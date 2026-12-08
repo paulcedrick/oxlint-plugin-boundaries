@@ -1,11 +1,9 @@
 import { describe, expect, it } from "bun:test";
 
-import { compileConfig, deriveWorkspaceScope } from "../src/config.ts";
+import { compileConfig, deriveWorkspaceScope, deriveWorkspaceScopes } from "../src/config.ts";
 import type { CompiledBoundaries } from "../src/config.ts";
 import { evaluate } from "../src/engine.ts";
 
-// A representative, valid `settings.boundaries` block (the public contract from
-// the README). Reused across the happy-path tests; clone + tweak for edge cases.
 function validRaw(): Record<string, unknown> {
   return {
     elements: [
@@ -29,30 +27,30 @@ function validRaw(): Record<string, unknown> {
 }
 
 describe("config: compileConfig — shape", () => {
-  it("returns the compiled-config surface Step 4 consumes", () => {
+  it("returns the compiled-config surface rules consume", () => {
     const c: CompiledBoundaries = compileConfig(validRaw());
     expect(Array.isArray(c.elements)).toBe(true);
-    // table.ELEMENTS is the same ordered list the engine classifies against.
     expect(c.table.ELEMENTS).toBe(c.elements);
     expect(c.table.ALLOW).toBeDefined();
     expect(c.table.TYPE_ONLY_ALLOW).toBeDefined();
+    expect(c.table.DISALLOW).toBeDefined();
     expect(c.default).toBe("disallow");
     expect(Array.isArray(c.ignore)).toBe(true);
     expect(c.workspaceScope).toBe("@scope/");
+    expect(c.workspaceScopes).toEqual(["@scope/"]);
+    expect(c.aliases).toEqual([]);
     expect(typeof c.messageFor).toBe("function");
   });
 });
 
-describe("config: element pattern compiler (gotcha G6)", () => {
+describe("config: element pattern compiler", () => {
   it("compiles `dir/**` into a working matcher", () => {
     const c = compileConfig(validRaw());
     const core = c.elements.find((e) => e.type === "core");
     expect(core?.test("packages/core/index.ts")).toBe(true);
   });
 
-  it("classifies a path EQUAL to the package dir (no trailing slash) — the G6 regression", () => {
-    // A bare workspace specifier resolves to a package dir with no trailing
-    // segment. `^prefix/` would miss it; `^prefix(/|$)` must match it.
+  it("classifies a path EQUAL to the package dir (no trailing slash)", () => {
     const c = compileConfig(validRaw());
     const core = c.elements.find((e) => e.type === "core");
     expect(core?.test("packages/core")).toBe(true);
@@ -67,8 +65,6 @@ describe("config: element pattern compiler (gotcha G6)", () => {
 
   it("respects first-match-wins ordering via the engine table (specific before parent)", () => {
     const c = compileConfig(validRaw());
-    // Both `api-http` and `api` patterns prefix this path; the ordered list must
-    // surface api-http first.
     const firstMatch = c.elements.find((e) => e.test("apps/api/src/http/app.ts"));
     expect(firstMatch?.type).toBe("api-http");
   });
@@ -85,8 +81,36 @@ describe("config: element pattern compiler (gotcha G6)", () => {
     expect(core?.test("packages/core-utils/x.ts")).toBe(false);
   });
 
+  it("supports wildcard segments (`*` and `**`) inside element patterns", () => {
+    const c = compileConfig({
+      elements: [
+        { type: "data-access", pattern: "libs/*/data-access/*/src/**" },
+        { type: "deep-feature", pattern: "libs/**/feature/src/**" },
+      ],
+      rules: [],
+    });
+    const dataAccess = c.elements[0];
+    expect(dataAccess?.test("libs/platform/data-access/audit-log/src/index.ts")).toBe(true);
+    expect(dataAccess?.test("libs/platform/data-access/audit-log/src")).toBe(true);
+    expect(dataAccess?.test("libs/platform/ui/button/src/index.ts")).toBe(false);
+
+    const deepFeature = c.elements[1];
+    expect(deepFeature?.test("libs/a/b/feature/src/index.ts")).toBe(true);
+    expect(deepFeature?.test("libs/feature/src/index.ts")).toBe(true);
+  });
+
+  it("supports multiple patterns (`string[]`) for a single element type", () => {
+    const c = compileConfig({
+      elements: [{ type: "shared", pattern: ["packages/shared/**", "libs/common/**"] }],
+      rules: [],
+    });
+    const shared = c.elements[0];
+    expect(shared?.test("packages/shared/src/a.ts")).toBe(true);
+    expect(shared?.test("libs/common/index.ts")).toBe(true);
+    expect(shared?.test("apps/web/index.ts")).toBe(false);
+  });
+
   it("escapes regex metacharacters in the literal portion", () => {
-    // A dot in the path segment must be a literal dot, not 'any char'.
     const c = compileConfig({
       elements: [{ type: "dot", pattern: "packages/a.b/**" }],
       rules: [],
@@ -98,7 +122,7 @@ describe("config: element pattern compiler (gotcha G6)", () => {
   });
 });
 
-describe("config: rules normalize into ALLOW / TYPE_ONLY_ALLOW", () => {
+describe("config: rules normalize into ALLOW / TYPE_ONLY_ALLOW / DISALLOW", () => {
   it("puts value rules (no importKind) into ALLOW", () => {
     const c = compileConfig(validRaw());
     expect(c.table.ALLOW.api).toEqual(new Set(["core"]));
@@ -111,7 +135,7 @@ describe("config: rules normalize into ALLOW / TYPE_ONLY_ALLOW", () => {
     expect(c.table.ALLOW["api-client"]).toBeUndefined();
   });
 
-  it("treats importKind:'value' the same as omitting importKind", () => {
+  it("treats importKind:'value' on allow the same as omitting importKind", () => {
     const c = compileConfig({
       elements: [
         { type: "a", pattern: "a/**" },
@@ -122,6 +146,40 @@ describe("config: rules normalize into ALLOW / TYPE_ONLY_ALLOW", () => {
     });
     expect(c.table.ALLOW.a).toEqual(new Set(["b"]));
     expect(c.table.TYPE_ONLY_ALLOW.a).toBeUndefined();
+  });
+
+  it("supports `from: string[]` across multiple source element types", () => {
+    const c = compileConfig({
+      elements: [
+        { type: "web", pattern: "apps/web/**" },
+        { type: "mobile", pattern: "apps/mobile/**" },
+        { type: "schemas", pattern: "packages/schemas/**" },
+      ],
+      rules: [{ from: ["web", "mobile"], allow: ["schemas"] }],
+    });
+    expect(c.table.ALLOW.web).toEqual(new Set(["schemas"]));
+    expect(c.table.ALLOW.mobile).toEqual(new Set(["schemas"]));
+  });
+
+  it("normalizes `disallow` rules into DISALLOW / VALUE_DISALLOW / TYPE_DISALLOW", () => {
+    const c = compileConfig({
+      elements: [
+        { type: "web", pattern: "apps/web/**" },
+        { type: "db", pattern: "packages/db/**" },
+        { type: "api", pattern: "apps/api/**" },
+        { type: "secret", pattern: "packages/secret/**" },
+      ],
+      rules: [
+        { from: "web", disallow: ["db"], message: "web must never touch db" },
+        { from: "web", disallow: ["api"], importKind: "value" },
+        { from: "web", disallow: ["secret"], importKind: "type" },
+      ],
+      default: "allow",
+    });
+    expect(c.table.DISALLOW?.web).toEqual(new Set(["db"]));
+    expect(c.table.VALUE_DISALLOW?.web).toEqual(new Set(["api"]));
+    expect(c.table.TYPE_DISALLOW?.web).toEqual(new Set(["secret"]));
+    expect(c.messageFor("web", "db")).toBe("web must never touch db");
   });
 
   it("unions multiple rules with the same `from` instead of overwriting", () => {
@@ -161,94 +219,131 @@ describe("config: rules normalize into ALLOW / TYPE_ONLY_ALLOW", () => {
 describe("config: end-to-end with the engine", () => {
   it("feeds the compiled table into evaluate() for allow / deny / type-only / self", () => {
     const { table } = compileConfig(validRaw());
-    // value-allow
     expect(evaluate("api", "core", false, table).reason).toBe("value-allow");
-    // disallow (edge absent everywhere)
     expect(evaluate("core", "api", false, table).allowed).toBe(false);
-    // type-only allowed on a type import...
     expect(evaluate("api-client", "core", true, table).reason).toBe("type-allow");
-    // ...but the same edge denied on a value import
     expect(evaluate("api-client", "core", false, table).allowed).toBe(false);
-    // self
     expect(evaluate("api", "api", false, table).reason).toBe("self");
+  });
+
+  it("evaluates explicit disallow rules under default:'allow'", () => {
+    const { table, default: dflt } = compileConfig({
+      elements: [
+        { type: "web", pattern: "apps/web/**" },
+        { type: "db", pattern: "packages/db/**" },
+        { type: "api", pattern: "apps/api/**" },
+        { type: "schemas", pattern: "packages/schemas/**" },
+      ],
+      rules: [
+        { from: "web", disallow: ["db"] },
+        { from: "web", disallow: ["api"], importKind: "value" },
+      ],
+      default: "allow",
+    });
+    expect(evaluate("web", "schemas", false, table, dflt)).toEqual({
+      allowed: true,
+      reason: "default-allow",
+    });
+    expect(evaluate("web", "db", false, table, dflt).allowed).toBe(false);
+    expect(evaluate("web", "db", true, table, dflt).allowed).toBe(false);
+    expect(evaluate("web", "api", false, table, dflt).allowed).toBe(false);
+    expect(evaluate("web", "api", true, table, dflt).allowed).toBe(true);
   });
 });
 
-describe("config: default", () => {
-  it("defaults to 'disallow' when omitted", () => {
+describe("config: default & ignore & aliases", () => {
+  it("defaults `default` to 'disallow' when omitted and honors explicit 'allow'", () => {
     const raw = validRaw();
     delete raw.default;
     expect(compileConfig(raw).default).toBe("disallow");
-  });
-
-  it("carries through an explicit 'allow'", () => {
     expect(compileConfig({ ...validRaw(), default: "allow" }).default).toBe("allow");
   });
-});
 
-describe("config: ignore", () => {
-  it("compiles ignore globs into matchers usable by the Step-4 rule", () => {
+  it("compiles ignore globs into matchers and defaults to empty", () => {
     const c = compileConfig({
       ...validRaw(),
       ignore: ["**/*.test.ts", "packages/core/**"],
     });
     expect(c.ignore.length).toBe(2);
-    // `**/*.test.ts` should match a test file at any depth.
     expect(c.ignore.some((m) => m.test("apps/api/src/x.test.ts"))).toBe(true);
-    // `packages/core/**` should match files under core (and the bare dir).
     expect(c.ignore.some((m) => m.test("packages/core/index.ts"))).toBe(true);
     expect(c.ignore.some((m) => m.test("packages/core"))).toBe(true);
-  });
 
-  it("defaults to an empty ignore list", () => {
     const raw = validRaw();
     delete raw.ignore;
     expect(compileConfig(raw).ignore).toEqual([]);
   });
+
+  it("normalizes and sorts aliases longest-prefix-first", () => {
+    const c = compileConfig({
+      ...validRaw(),
+      aliases: {
+        "@/": "./src",
+        "@/features/": "src/features/",
+      },
+    });
+    expect(c.aliases).toEqual([
+      { prefix: "@/features/", target: "src/features/" },
+      { prefix: "@/", target: "src/" },
+    ]);
+  });
 });
 
 describe("config: messageFor", () => {
-  it("returns the configured per-edge message", () => {
+  it("returns the configured per-edge message or undefined", () => {
     const c = compileConfig(validRaw());
     expect(c.messageFor("api-client", "core")).toBe(
       "api-client may import core only as `import type`.",
     );
-  });
-
-  it("returns undefined for an edge with no custom message", () => {
-    const c = compileConfig(validRaw());
     expect(c.messageFor("api", "core")).toBeUndefined();
   });
 });
 
-describe("config: workspaceScope", () => {
-  it("uses an explicit settings.boundaries.workspaceScope", () => {
+describe("config: workspaceScope & single-package support", () => {
+  it("uses an explicit string or string[] workspaceScope", () => {
     expect(compileConfig(validRaw()).workspaceScope).toBe("@scope/");
+    expect(compileConfig(validRaw()).workspaceScopes).toEqual(["@scope/"]);
+
+    const multi = compileConfig({ ...validRaw(), workspaceScope: ["@acme/", "@shared/"] });
+    expect(multi.workspaceScope).toBe("@acme/");
+    expect(multi.workspaceScopes).toEqual(["@acme/", "@shared/"]);
   });
 
-  it("derives the common scope prefix from discovered package names when omitted", () => {
+  it("derives single or multiple scopes from discovered package names when omitted", () => {
     const raw = validRaw();
     delete raw.workspaceScope;
-    const c = compileConfig(raw, {
+    const single = compileConfig(raw, {
       packageNames: ["@acme/core", "@acme/api", "@acme/api-client"],
     });
-    expect(c.workspaceScope).toBe("@acme/");
+    expect(single.workspaceScope).toBe("@acme/");
+    expect(single.workspaceScopes).toEqual(["@acme/"]);
+
+    const multi = compileConfig(raw, {
+      packageNames: ["@acme/core", "@shared/ui"],
+    });
+    expect(multi.workspaceScope).toBe("@acme/");
+    expect(multi.workspaceScopes).toEqual(["@acme/", "@shared/"]);
   });
 
-  it("throws an actionable error when workspaceScope is neither set nor derivable", () => {
+  it("allows omitting workspaceScope in single-package or unscoped repos", () => {
     const raw = validRaw();
     delete raw.workspaceScope;
-    expect(() => compileConfig(raw)).toThrow(/workspaceScope/);
+    const c = compileConfig(raw);
+    expect(c.workspaceScope).toBeNull();
+    expect(c.workspaceScopes).toEqual([]);
   });
 
-  it("deriveWorkspaceScope finds the shared @scope/ prefix", () => {
+  it("deriveWorkspaceScope and deriveWorkspaceScopes behave accurately", () => {
     expect(deriveWorkspaceScope(["@acme/core", "@acme/api"])).toBe("@acme/");
-  });
-
-  it("deriveWorkspaceScope returns null when names share no @scope/ prefix", () => {
     expect(deriveWorkspaceScope(["@acme/core", "@other/api"])).toBeNull();
     expect(deriveWorkspaceScope(["plain", "core"])).toBeNull();
     expect(deriveWorkspaceScope([])).toBeNull();
+
+    expect(deriveWorkspaceScopes(["@acme/core", "@other/api", "plain"])).toEqual([
+      "@acme/",
+      "@other/",
+    ]);
+    expect(deriveWorkspaceScopes([])).toEqual([]);
   });
 });
 
@@ -270,56 +365,74 @@ describe("config: validation errors (actionable, specific)", () => {
       compileConfig({
         elements: [{ pattern: "a/**" }],
         rules: [],
-        workspaceScope: "@s/",
       }),
     ).toThrow(/type/);
     expect(() =>
       compileConfig({
         elements: [{ type: "a" }],
         rules: [],
-        workspaceScope: "@s/",
+      }),
+    ).toThrow(/pattern/);
+    expect(() =>
+      compileConfig({
+        elements: [{ type: "a", pattern: [] }],
+        rules: [],
       }),
     ).toThrow(/pattern/);
   });
 
-  it("rejects a rule missing `from` or `allow`", () => {
+  it("rejects overly broad element patterns like `**` or `*`", () => {
+    expect(() =>
+      compileConfig({
+        elements: [{ type: "a", pattern: "**" }],
+        rules: [],
+      }),
+    ).toThrow(/too broad/);
+    expect(() =>
+      compileConfig({
+        elements: [{ type: "a", pattern: "*" }],
+        rules: [],
+      }),
+    ).toThrow(/too broad/);
+  });
+
+  it("rejects a rule missing `from` or both `allow` and `disallow`", () => {
     expect(() =>
       compileConfig({
         elements: [{ type: "a", pattern: "a/**" }],
         rules: [{ allow: ["a"] }],
-        workspaceScope: "@s/",
       }),
     ).toThrow(/from/);
     expect(() =>
       compileConfig({
         elements: [{ type: "a", pattern: "a/**" }],
         rules: [{ from: "a" }],
-        workspaceScope: "@s/",
       }),
-    ).toThrow(/allow/);
+    ).toThrow(/allow.*disallow/);
   });
 
-  it("rejects a rule.from referencing an unknown element type", () => {
+  it("rejects unknown element types in rule.from, rule.allow, and rule.disallow", () => {
     expect(() =>
       compileConfig({
         elements: [{ type: "a", pattern: "a/**" }],
         rules: [{ from: "ghost", allow: ["a"] }],
-        workspaceScope: "@s/",
       }),
     ).toThrow(/ghost/);
-  });
-
-  it("rejects a rule.allow referencing an unknown element type", () => {
     expect(() =>
       compileConfig({
         elements: [{ type: "a", pattern: "a/**" }],
         rules: [{ from: "a", allow: ["ghost"] }],
-        workspaceScope: "@s/",
+      }),
+    ).toThrow(/ghost/);
+    expect(() =>
+      compileConfig({
+        elements: [{ type: "a", pattern: "a/**" }],
+        rules: [{ from: "a", disallow: ["ghost"] }],
       }),
     ).toThrow(/ghost/);
   });
 
-  it("rejects a bad importKind", () => {
+  it("rejects bad importKind, default, duplicate element type, workspaceScope, and aliases", () => {
     expect(() =>
       compileConfig({
         elements: [
@@ -327,16 +440,9 @@ describe("config: validation errors (actionable, specific)", () => {
           { type: "b", pattern: "b/**" },
         ],
         rules: [{ from: "a", allow: ["b"], importKind: "typeof" }],
-        workspaceScope: "@s/",
       }),
     ).toThrow(/importKind/);
-  });
-
-  it("rejects a bad `default`", () => {
     expect(() => compileConfig({ ...validRaw(), default: "maybe" })).toThrow(/default/);
-  });
-
-  it("rejects a duplicate element type", () => {
     expect(() =>
       compileConfig({
         elements: [
@@ -344,19 +450,10 @@ describe("config: validation errors (actionable, specific)", () => {
           { type: "a", pattern: "a2/**" },
         ],
         rules: [],
-        workspaceScope: "@s/",
       }),
     ).toThrow(/duplicate|a/);
-  });
-
-  it("rejects an unsupported pattern shape rather than silently mis-matching", () => {
-    // A mid-segment wildcard like `packages/*/src` is not in the supported set.
-    expect(() =>
-      compileConfig({
-        elements: [{ type: "a", pattern: "packages/*/src/**" }],
-        rules: [],
-        workspaceScope: "@s/",
-      }),
-    ).toThrow(/pattern/);
+    expect(() => compileConfig({ ...validRaw(), workspaceScope: "" })).toThrow(/workspaceScope/);
+    expect(() => compileConfig({ ...validRaw(), workspaceScope: [] })).toThrow(/workspaceScope/);
+    expect(() => compileConfig({ ...validRaw(), aliases: "bad" })).toThrow(/aliases/);
   });
 });

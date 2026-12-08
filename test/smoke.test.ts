@@ -2,11 +2,9 @@ import { describe, expect, it } from "bun:test";
 
 // Smoke test — the package's load-time contract.
 //
-// This asserts the SHIPPED public API: the default export is a valid oxlint
-// plugin object named `boundaries` exposing the two rules. It is expected to
-// FAIL during Step 1 (the entry point throws "not implemented yet") and to go
-// green once Steps 2-4 assemble the real plugin. It is the tripwire that the
-// extraction actually produced a loadable plugin — not just files on disk.
+// Asserts the SHIPPED public API: the default export is a valid oxlint
+// plugin object named `boundaries` exposing both rules with Oxlint's
+// `createOnce` API and ESLint-compatible `create` (via `eslintCompatPlugin`).
 
 describe("oxlint-plugin-boundaries: public entry", () => {
   it("default-exports an oxlint plugin named 'boundaries'", async () => {
@@ -26,13 +24,14 @@ describe("oxlint-plugin-boundaries: public entry", () => {
     expect(ruleIds).toContain("no-unknown");
   });
 
-  it("exposes createOnce on each rule (oxlint jsPlugins shape)", async () => {
+  it("exposes createOnce (Oxlint) and create (ESLint compat) on each rule", async () => {
     const mod = await import("../src/index.ts");
     const plugin = mod.default;
 
     for (const id of ["element-types", "no-unknown"] as const) {
-      const rule = (plugin.rules as Record<string, { createOnce?: unknown }>)[id];
+      const rule = (plugin.rules as Record<string, { createOnce?: unknown; create?: unknown }>)[id];
       expect(typeof rule?.createOnce).toBe("function");
+      expect(typeof rule?.create).toBe("function");
     }
   });
 });

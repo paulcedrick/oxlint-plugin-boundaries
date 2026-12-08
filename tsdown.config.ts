@@ -2,17 +2,15 @@ import { defineConfig } from "tsdown";
 
 // Build the plugin from real TypeScript source to ESM `.js` + `.d.ts`.
 //
-// Why a build step at all (the in-repo Postpipe version shipped raw `.mjs`,
-// gotcha G3): even though this package now requires Node >= 24 (which strips
-// TypeScript natively), shipping compiled `.js` keeps the published artifact a
-// plain, dependency-free ESM module — no reliance on the consumer's Node having
-// type-stripping enabled, and full `.d.ts` for type consumers. `target` below
-// pins the OUTPUT to our supported Node floor.
+// Shipping compiled `.js` keeps the published artifact a plain, dependency-free
+// ESM module with full `.d.ts` types — no reliance on the consumer's Node
+// having TypeScript type-stripping enabled. `target` pins the output to our
+// supported Node floor (`engines.node` in package.json).
 export default defineConfig({
   entry: ["src/index.ts"],
   format: ["esm"],
   platform: "node",
-  target: "node24",
+  target: "node22",
   dts: true,
   clean: true,
   // package.json is `"type": "module"`, so a `.js` file is already ESM. Force

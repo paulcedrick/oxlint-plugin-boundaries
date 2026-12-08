@@ -1,0 +1,88 @@
+name: CI
+
+# Read-only verification workflow safe for both internal and fork PRs.
+# Publishing lives in `release.yml` (push to main / workflow_dispatch only) so
+# write permissions never block external contributor PRs.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Type-check
+        run: bun run type-check
+
+      - name: Format check
+        run: bun run fmt:check
+
+      - name: Build (tsdown -> dist, runs publint + attw)
+        run: bun run build
+
+      - name: Lint (dogfood this plugin)
+        run: bun run lint
+
+      - name: Test
+        run: bun test
+
+  # Exercise the built plugin against both the peerDependency floor and latest
+  # oxlint so breaking jsPlugins API changes are caught early.
+  oxlint-matrix:
+    name: oxlint (${{ matrix.oxlint }})
+    needs: verify
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        oxlint: ["1.69.0", "latest"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build
+        run: bun run build
+
+      - name: Install oxlint@${{ matrix.oxlint }} in isolated prefix
+        run: |
+          mkdir -p /tmp/oxlint-matrix
+          npm --prefix /tmp/oxlint-matrix install --no-save "oxlint@${{ matrix.oxlint }}"
+          /tmp/oxlint-matrix/node_modules/.bin/oxlint --version
+
+      - name: Run e2e suite against oxlint@${{ matrix.oxlint }}
+        env:
+          OXLINT_BIN: /tmp/oxlint-matrix/node_modules/.bin/oxlint
+        run: bun test test/e2e.test.ts
