@@ -1,60 +1,73 @@
-// Config layer - translate the user's `settings.boundaries` into exactly the
+// Config layer — validate and compile `settings.boundaries` into the
 // structures the generic engine consumes.
 //
-// The engine (engine.ts) is table-free: it takes an ordered `Element[]`, an
-// `ALLOW` map and a `TYPE_ONLY_ALLOW` map and evaluates edges. It knows nothing
-// about the public config schema. THIS module is the only place that schema is
-// understood: it validates the raw config once (throwing actionable errors),
-// compiles element/ignore patterns to matchers, and normalizes the directional
-// rules into the engine's two allow-maps. Pure - no oxlint imports, no
-// filesystem; the Step-4 rule layer wires the compiled output into oxlint.
+// The engine (`engine.ts`) is schema-free: it takes ordered `Element[]`
+// matchers, allow/disallow maps, and optional path aliases. THIS module is the
+// only place the public config schema is parsed and validated (throwing
+// actionable `BoundariesConfigError`s on misconfiguration). Pure — no oxlint
+// imports, no filesystem access.
 
-import type { BoundaryTable, Element } from "./engine.js";
-// Re-export the engine verdict type so Step 4 can import everything it needs
-// from one place.
-export type { BoundaryTable, Element, Verdict } from "./engine.js";
+import type { AliasEntry, BoundaryTable, Element } from "./engine.js";
+export type { AliasEntry, BoundaryTable, Element, Verdict } from "./engine.js";
 
-// A single `settings.boundaries.elements[]` entry, post-validation.
+/** A single `settings.boundaries.elements[]` entry. */
 export interface ElementConfig {
   type: string;
-  pattern: string;
+  pattern: string | string[];
 }
 
-// A single `settings.boundaries.rules[]` entry, post-validation.
+/** A single `settings.boundaries.rules[]` entry. */
 export interface RuleConfig {
-  from: string;
-  allow: string[];
+  from: string | string[];
+  allow?: string[];
+  disallow?: string[];
   importKind?: "value" | "type";
   message?: string;
 }
 
-// The compiled, validated config the Step-4 rules consume. `elements` and
-// `table.ELEMENTS` are the SAME array (the engine classifies against
-// `table.ELEMENTS`); both are exposed for call-site clarity.
+/** Public `settings.boundaries` configuration shape (for `.oxlintrc.json` or `oxlint.config.ts`). */
+export interface BoundariesSettings {
+  elements: ElementConfig[];
+  rules: RuleConfig[];
+  default?: "allow" | "disallow";
+  ignore?: string[];
+  workspaceScope?: string | string[];
+  aliases?: Record<string, string>;
+}
+
+/** Compiled, validated config consumed by the oxlint rule layer. */
 export interface CompiledBoundaries {
-  // Ordered, first-match-wins element matchers.
+  /** Ordered, first-match-wins element matchers. */
   elements: Element[];
-  // The engine table: ELEMENTS + ALLOW + TYPE_ONLY_ALLOW.
+  /** The engine table: ELEMENTS + ALLOW / TYPE_ONLY_ALLOW / DISALLOW maps. */
   table: BoundaryTable;
-  // Verdict for an edge no rule covers. Applied by the Step-4 rule, not the engine.
+  /** Verdict for an edge no rule covers. */
   default: "allow" | "disallow";
-  // Compiled matchers for files to skip entirely (root-relative path tests).
+  /** Compiled matchers for files to skip entirely (root-relative path tests). */
   ignore: Element[];
-  // Scope prefix marking workspace-internal bare specifiers, e.g. "@scope/".
-  workspaceScope: string;
-  // Per-edge custom message, or undefined when none was configured.
+  /**
+   * Primary workspace scope prefix (e.g. `"@scope/"`), or `null` when none is
+   * configured or derivable (e.g. single-package or unscoped repos).
+   */
+  workspaceScope: string | null;
+  /** All configured or derived workspace scope prefixes (e.g. `["@acme/", "@shared/"]`). */
+  workspaceScopes: string[];
+  /** Path alias mappings sorted longest-prefix-first. */
+  aliases: AliasEntry[];
+  /** Per-edge custom message, or undefined when none was configured. */
   messageFor: (fromType: string, toType: string) => string | undefined;
 }
 
-// Options for compileConfig.
+/** Options for {@link compileConfig}. */
 export interface CompileConfigOptions {
-  // Workspace package names (from `discoverPackages`) used to DERIVE
-  // `workspaceScope` when the config omits it. Ignored when the config sets
-  // `workspaceScope` explicitly.
+  /**
+   * Workspace package names (from `discoverPackages`) used to derive
+   * `workspaceScope` / `workspaceScopes` when omitted from config.
+   */
   packageNames?: string[];
 }
 
-// Thrown for any invalid `settings.boundaries`. The message is actionable.
+/** Thrown for any invalid `settings.boundaries`. The message is actionable. */
 export class BoundariesConfigError extends Error {
   constructor(message: string) {
     super(`Invalid settings.boundaries: ${message}`);
@@ -72,66 +85,15 @@ function isObject(value: unknown): value is Record<string, unknown> {
 
 // --- pattern compilation ----------------------------------------------------
 
-// Escape every RegExp metacharacter in a literal path fragment.
 function escapeLiteral(literal: string): string {
   return literal.replaceAll(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-// Compile an ELEMENT pattern (a root-relative path prefix) to a matcher.
-//
-// Supported shapes - the small set monorepos actually use:
-//   - "dir/<star><star>" -> match the dir itself AND anything under it.
-//   - "dir"              -> identical (a bare directory).
-//
-// Both compile to `^<dir>(/|$)` (gotcha G6). The `(/|$)` boundary is the whole
-// point: a bare workspace specifier (`@scope/core`) resolves to a package dir
-// with NO trailing segment, so a "must be followed by slash" test would
-// silently classify it as null and no-op the rule. `(/|$)` matches the dir
-// itself while still preventing `apps/api` from matching `apps/api-client`.
-//
-// Anything else (a mid-segment wildcard, a `*.ext` tail, a leading globstar
-// segment) is rejected - element patterns are prefixes, not file globs.
-function compileElementPattern(pattern: string, label: string): (relPath: string) => boolean {
-  const normalized = pattern.replaceAll("\\", "/").replace(/^\.\//, "");
-  // Strip an optional trailing globstar segment (or bare slash) for the prefix.
-  const dir = normalized.replace(/\/\*\*$/, "").replace(/\/+$/, "");
-  if (dir === "" || dir === "**") {
-    fail(`${label} pattern ${JSON.stringify(pattern)} is too broad - name a directory.`);
-  }
-  if (dir.includes("*")) {
-    fail(
-      `${label} pattern ${JSON.stringify(pattern)} is unsupported - element patterns must be a ` +
-        `directory ("dir") or a directory tree ("dir" + slash + globstar), with no wildcards ` +
-        `inside the path.`,
-    );
-  }
-  const re = new RegExp(`^${escapeLiteral(dir)}(/|$)`);
-  return (relPath) => re.test(relPath);
-}
-
-// Compile an IGNORE glob to a matcher. Ignore patterns are file globs (they
-// match a whole root-relative path), so they support a broader vocabulary than
-// element prefixes:
-//   - globstar -> any characters, any depth (`.*`)
-//   - `*`      -> any characters within a single segment (`[^/]*`)
-//   - a trailing "dir/" + globstar also matches the bare dir (`(/|$)`
-//     boundary), matching element semantics so an ignore and an element written
-//     the same way agree.
-//
-// Everything else is treated as a literal.
-function compileIgnorePattern(pattern: string): (relPath: string) => boolean {
-  const normalized = pattern.replaceAll("\\", "/").replace(/^\.\//, "");
-  // Special-case a trailing globstar segment so `packages/core/<star><star>`
-  // also matches the bare dir `packages/core` (same `(/|$)` boundary as
-  // element patterns).
-  const trailingTree = normalized.endsWith("/**");
-  const body = trailingTree ? normalized.slice(0, -3) : normalized;
-
+function globToRegexSource(body: string): string {
   let source = "";
   let i = 0;
   while (i < body.length) {
     if (body.startsWith("**/", i)) {
-      // Leading globstar segment - any number of leading segments (incl. none).
       source += "(?:.*/)?";
       i += 3;
     } else if (body.startsWith("**", i)) {
@@ -140,13 +102,45 @@ function compileIgnorePattern(pattern: string): (relPath: string) => boolean {
     } else if (body[i] === "*") {
       source += "[^/]*";
       i += 1;
+    } else if (body[i] === "?") {
+      source += "[^/]";
+      i += 1;
     } else {
       source += escapeLiteral(body[i] as string);
       i += 1;
     }
   }
+  return source;
+}
+
+/**
+ * Compile an ELEMENT pattern (root-relative directory prefix or glob) to a matcher.
+ *
+ * Supports literal paths (`packages/core`, `packages/core/**`) and glob segments
+ * (`libs/*\/data-access/**`, `apps/**\/src`). Always anchors with `^<pattern>(/|$)`
+ * so bare workspace package directories classify cleanly without letting
+ * `apps/api` swallow `apps/api-client`.
+ */
+function compileElementPattern(pattern: string, label: string): (relPath: string) => boolean {
+  const normalized = pattern.replaceAll("\\", "/").replace(/^\.\//, "");
+  const dir = normalized.replace(/\/\*\*$/, "").replace(/\/+$/, "");
+  if (dir === "" || /^[*?/]+$/.test(dir)) {
+    fail(`${label} pattern ${JSON.stringify(pattern)} is too broad - name a directory.`);
+  }
+  const re = new RegExp(`^${globToRegexSource(dir)}(/|$)`);
+  return (relPath) => re.test(relPath);
+}
+
+/**
+ * Compile an IGNORE glob to a matcher against root-relative paths.
+ * A trailing `dir/**` also matches the bare `dir` via `(/|$)`.
+ */
+function compileIgnorePattern(pattern: string): (relPath: string) => boolean {
+  const normalized = pattern.replaceAll("\\", "/").replace(/^\.\//, "");
+  const trailingTree = normalized.endsWith("/**");
+  const body = trailingTree ? normalized.slice(0, -3) : normalized;
   const tail = trailingTree ? "(/|$)" : "$";
-  const re = new RegExp(`^${source}${tail}`);
+  const re = new RegExp(`^${globToRegexSource(body)}${tail}`);
   return (relPath) => re.test(relPath);
 }
 
@@ -163,14 +157,36 @@ function validateElements(raw: unknown): ElementConfig[] {
     if (typeof type !== "string" || type === "") {
       fail(`elements[${idx}] is missing a string \`type\`.`);
     }
-    if (typeof pattern !== "string" || pattern === "") {
-      fail(`elements[${idx}] (type ${JSON.stringify(type)}) is missing a string \`pattern\`.`);
+    const isValidString = typeof pattern === "string" && pattern !== "";
+    const isValidArray =
+      Array.isArray(pattern) &&
+      pattern.length > 0 &&
+      pattern.every((p) => typeof p === "string" && p !== "");
+    if (!isValidString && !isValidArray) {
+      fail(
+        `elements[${idx}] (type ${JSON.stringify(type)}) is missing a string or non-empty string[] \`pattern\`.`,
+      );
     }
     if (seen.has(type)) fail(`duplicate element type ${JSON.stringify(type)}.`);
     seen.add(type);
-    out.push({ type, pattern });
+    out.push({ type, pattern: pattern as string | string[] });
   });
   return out;
+}
+
+function validateTypeList(rawList: unknown, fieldLabel: string, knownTypes: Set<string>): string[] {
+  if (!Array.isArray(rawList)) {
+    fail(`${fieldLabel} must be an array of element type names.`);
+  }
+  rawList.forEach((to, j) => {
+    if (typeof to !== "string" || to === "") {
+      fail(`${fieldLabel}[${j}] must be a non-empty string.`);
+    }
+    if (!knownTypes.has(to)) {
+      fail(`${fieldLabel} references unknown element type ${JSON.stringify(to)}.`);
+    }
+  });
+  return rawList as string[];
 }
 
 function validateRules(raw: unknown, knownTypes: Set<string>): RuleConfig[] {
@@ -178,24 +194,40 @@ function validateRules(raw: unknown, knownTypes: Set<string>): RuleConfig[] {
   const out: RuleConfig[] = [];
   raw.forEach((entry, idx) => {
     if (!isObject(entry)) fail(`rules[${idx}] must be an object.`);
-    const { from, allow, importKind, message } = entry;
-    if (typeof from !== "string" || from === "") {
-      fail(`rules[${idx}] is missing a string \`from\`.`);
+    const { from, allow, disallow, importKind, message } = entry;
+
+    let fromList: string[];
+    if (typeof from === "string" && from !== "") {
+      fromList = [from];
+    } else if (
+      Array.isArray(from) &&
+      from.length > 0 &&
+      from.every((f) => typeof f === "string" && f !== "")
+    ) {
+      fromList = from as string[];
+    } else {
+      fail(`rules[${idx}] is missing a string or non-empty string[] \`from\`.`);
     }
-    if (!knownTypes.has(from)) {
-      fail(`rules[${idx}].from references unknown element type ${JSON.stringify(from)}.`);
-    }
-    if (!Array.isArray(allow)) {
-      fail(`rules[${idx}] (from ${JSON.stringify(from)}) is missing an \`allow\` array.`);
-    }
-    allow.forEach((to, j) => {
-      if (typeof to !== "string" || to === "") {
-        fail(`rules[${idx}].allow[${j}] must be a non-empty string.`);
+
+    for (const f of fromList) {
+      if (!knownTypes.has(f)) {
+        fail(`rules[${idx}].from references unknown element type ${JSON.stringify(f)}.`);
       }
-      if (!knownTypes.has(to)) {
-        fail(`rules[${idx}].allow references unknown element type ${JSON.stringify(to)}.`);
-      }
-    });
+    }
+
+    if (allow === undefined && disallow === undefined) {
+      fail(
+        `rules[${idx}] (from ${JSON.stringify(from)}) is missing an \`allow\` or \`disallow\` array.`,
+      );
+    }
+
+    const validatedAllow =
+      allow !== undefined ? validateTypeList(allow, `rules[${idx}].allow`, knownTypes) : undefined;
+    const validatedDisallow =
+      disallow !== undefined
+        ? validateTypeList(disallow, `rules[${idx}].disallow`, knownTypes)
+        : undefined;
+
     if (importKind !== undefined && importKind !== "value" && importKind !== "type") {
       fail(
         `rules[${idx}].importKind must be "value" or "type" (got ${JSON.stringify(importKind)}).`,
@@ -204,9 +236,11 @@ function validateRules(raw: unknown, knownTypes: Set<string>): RuleConfig[] {
     if (message !== undefined && typeof message !== "string") {
       fail(`rules[${idx}].message must be a string.`);
     }
+
     out.push({
-      from,
-      allow: allow as string[],
+      from: fromList.length === 1 ? (fromList[0] as string) : fromList,
+      ...(validatedAllow !== undefined ? { allow: validatedAllow } : {}),
+      ...(validatedDisallow !== undefined ? { disallow: validatedDisallow } : {}),
       ...(importKind !== undefined ? { importKind: importKind as "value" | "type" } : {}),
       ...(message !== undefined ? { message: message as string } : {}),
     });
@@ -214,28 +248,69 @@ function validateRules(raw: unknown, knownTypes: Set<string>): RuleConfig[] {
   return out;
 }
 
+function validateAliases(raw: unknown): AliasEntry[] {
+  if (raw === undefined) return [];
+  if (!isObject(raw)) {
+    fail(
+      '`aliases` must be an object mapping specifier prefixes to root-relative paths (e.g. { "@/": "src/" }).',
+    );
+  }
+  const entries: AliasEntry[] = [];
+  for (const [prefix, targetRaw] of Object.entries(raw)) {
+    if (prefix === "") fail("`aliases` keys must be non-empty strings.");
+    if (typeof targetRaw !== "string" || targetRaw === "") {
+      fail(`aliases[${JSON.stringify(prefix)}] must be a non-empty string.`);
+    }
+    let target = targetRaw.replaceAll("\\", "/").replace(/^\.\//, "");
+    if (prefix.endsWith("/") && !target.endsWith("/")) {
+      target += "/";
+    }
+    entries.push({ prefix, target });
+  }
+  // Longest prefix wins when one alias is a prefix of another.
+  entries.sort((a, b) => b.prefix.length - a.prefix.length);
+  return entries;
+}
+
 // --- workspaceScope ---------------------------------------------------------
 
-// Derive the workspace scope prefix shared by every package name, e.g.
-// `["@acme/core", "@acme/api"]` -> `"@acme/"`. Returns null when the names do
-// not all share a single `@scope/` prefix (so the caller can fall back to the
-// explicit config field or fail loudly).
+/**
+ * Derive the single workspace scope prefix shared by EVERY package name, e.g.
+ * `["@acme/core", "@acme/api"]` -> `"@acme/"`. Returns `null` when packages are
+ * empty, unscoped, or span multiple scopes.
+ */
 export function deriveWorkspaceScope(packageNames: string[]): string | null {
   const scopes = new Set<string>();
   for (const name of packageNames) {
     const match = /^(@[^/]+\/)/.exec(name);
-    if (!match) return null; // an unscoped package - no common scope
+    if (!match) return null; // an unscoped package — no single common scope
     scopes.add(match[1] as string);
   }
   if (scopes.size !== 1) return null;
   return [...scopes][0] as string;
 }
 
+/**
+ * Derive all unique `@scope/` prefixes present across discovered workspace
+ * packages, preserving encounter order. Returns `[]` for single-package repos
+ * or workspaces with only unscoped packages.
+ */
+export function deriveWorkspaceScopes(packageNames: string[]): string[] {
+  const scopes = new Set<string>();
+  for (const name of packageNames) {
+    const match = /^(@[^/]+\/)/.exec(name);
+    if (match) scopes.add(match[1] as string);
+  }
+  return [...scopes];
+}
+
 // --- entry point ------------------------------------------------------------
 
-// Validate and compile a raw `settings.boundaries` object into the structures
-// the Step-4 rules consume. Throws BoundariesConfigError with an actionable
-// message on any invalid config.
+/**
+ * Validate and compile a raw `settings.boundaries` object into the structures
+ * the rule layer consumes. Throws `BoundariesConfigError` with an actionable
+ * message on any invalid config.
+ */
 export function compileConfig(
   raw: unknown,
   options: CompileConfigOptions = {},
@@ -267,55 +342,99 @@ export function compileConfig(
     ignorePatterns = raw.ignore as string[];
   }
 
-  // `workspaceScope`: explicit field wins; otherwise derive from package names.
-  let workspaceScope: string;
+  // `aliases`.
+  const aliases = validateAliases(raw.aliases);
+
+  // `workspaceScope`: explicit string or string[] wins; otherwise derive all
+  // `@scope/` prefixes from discovered package names (empty in single-package
+  // or unscoped repos).
+  let workspaceScopes: string[];
   if (raw.workspaceScope !== undefined) {
-    if (typeof raw.workspaceScope !== "string" || raw.workspaceScope === "") {
-      fail('`workspaceScope` must be a non-empty string (e.g. "@acme/").');
+    if (typeof raw.workspaceScope === "string") {
+      if (raw.workspaceScope === "") {
+        fail('`workspaceScope` must be a non-empty string or non-empty string[] (e.g. "@acme/").');
+      }
+      workspaceScopes = [raw.workspaceScope];
+    } else if (
+      Array.isArray(raw.workspaceScope) &&
+      raw.workspaceScope.length > 0 &&
+      raw.workspaceScope.every((s) => typeof s === "string" && s !== "")
+    ) {
+      workspaceScopes = [...new Set(raw.workspaceScope as string[])];
+    } else {
+      fail('`workspaceScope` must be a non-empty string or non-empty string[] (e.g. "@acme/").');
     }
-    workspaceScope = raw.workspaceScope;
   } else {
-    const derived = deriveWorkspaceScope(options.packageNames ?? []);
-    if (derived === null) {
-      fail(
-        "`workspaceScope` is required and could not be derived from the workspace package " +
-          "names. Set settings.boundaries.workspaceScope to your packages' shared scope " +
-          '(e.g. "@acme/").',
-      );
-    }
-    workspaceScope = derived;
+    workspaceScopes = deriveWorkspaceScopes(options.packageNames ?? []);
   }
+  const workspaceScope = workspaceScopes[0] ?? null;
 
   // Compile element matchers (ordered, first-match-wins preserved).
-  const elements: Element[] = elementConfigs.map((e) => ({
-    type: e.type,
-    test: compileElementPattern(e.pattern, `elements[type ${JSON.stringify(e.type)}]`),
-  }));
+  const elements: Element[] = elementConfigs.map((e) => {
+    const label = `elements[type ${JSON.stringify(e.type)}]`;
+    const patterns = (Array.isArray(e.pattern) ? e.pattern : [e.pattern]).map((p) =>
+      compileElementPattern(p, label),
+    );
+    return {
+      type: e.type,
+      test:
+        patterns.length === 1
+          ? (patterns[0] as (relPath: string) => boolean)
+          : (relPath) => patterns.some((match) => match(relPath)),
+    };
+  });
 
-  // Compile ignore matchers - reuse the Element shape (type is a placeholder
-  // label; only `test` is used by the rule).
+  // Compile ignore matchers.
   const ignore: Element[] = ignorePatterns.map((pattern, idx) => ({
     type: `ignore[${idx}]`,
     test: compileIgnorePattern(pattern),
   }));
 
-  // Normalize rules into ALLOW / TYPE_ONLY_ALLOW (union same-`from`, never
-  // overwrite). Keep a per-edge message lookup.
+  // Normalize rules into ALLOW / TYPE_ONLY_ALLOW / DISALLOW / VALUE_DISALLOW /
+  // TYPE_DISALLOW maps (union same-`from`, never overwrite).
   const ALLOW: Record<string, Set<string>> = {};
   const TYPE_ONLY_ALLOW: Record<string, Set<string>> = {};
+  const DISALLOW: Record<string, Set<string>> = {};
+  const VALUE_DISALLOW: Record<string, Set<string>> = {};
+  const TYPE_DISALLOW: Record<string, Set<string>> = {};
   const messages = new Map<string, string>();
   const edgeKey = (from: string, to: string) => `${from} ${to}`;
 
   for (const rule of ruleConfigs) {
-    const target = rule.importKind === "type" ? TYPE_ONLY_ALLOW : ALLOW;
-    const set = (target[rule.from] ??= new Set<string>());
-    for (const to of rule.allow) {
-      set.add(to);
-      if (rule.message !== undefined) messages.set(edgeKey(rule.from, to), rule.message);
+    const fromTypes = Array.isArray(rule.from) ? rule.from : [rule.from];
+    for (const from of fromTypes) {
+      if (rule.allow) {
+        const target = rule.importKind === "type" ? TYPE_ONLY_ALLOW : ALLOW;
+        const set = (target[from] ??= new Set<string>());
+        for (const to of rule.allow) {
+          set.add(to);
+          if (rule.message !== undefined) messages.set(edgeKey(from, to), rule.message);
+        }
+      }
+      if (rule.disallow) {
+        const target =
+          rule.importKind === "type"
+            ? TYPE_DISALLOW
+            : rule.importKind === "value"
+              ? VALUE_DISALLOW
+              : DISALLOW;
+        const set = (target[from] ??= new Set<string>());
+        for (const to of rule.disallow) {
+          set.add(to);
+          if (rule.message !== undefined) messages.set(edgeKey(from, to), rule.message);
+        }
+      }
     }
   }
 
-  const table: BoundaryTable = { ELEMENTS: elements, ALLOW, TYPE_ONLY_ALLOW };
+  const table: BoundaryTable = {
+    ELEMENTS: elements,
+    ALLOW,
+    TYPE_ONLY_ALLOW,
+    DISALLOW,
+    VALUE_DISALLOW,
+    TYPE_DISALLOW,
+  };
 
   return {
     elements,
@@ -323,6 +442,8 @@ export function compileConfig(
     default: dflt,
     ignore,
     workspaceScope,
+    workspaceScopes,
+    aliases,
     messageFor: (fromType, toType) => messages.get(edgeKey(fromType, toType)),
   };
 }

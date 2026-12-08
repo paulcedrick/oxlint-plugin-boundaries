@@ -1,44 +1,63 @@
 // Public entry point for oxlint-plugin-boundaries.
 //
-// Wires the generic engine (engine.ts) and the config layer (config.ts) into two
-// oxlint jsPlugins rules:
-//   - boundaries/element-types — enforce the configured allow-matrix (with the
-//     type-only carve-out and the `default` verdict).
-//   - boundaries/no-unknown    — flag a workspace specifier that resolves to no
-//     package (typo / deleted package).
+// Wires the generic engine (`engine.ts`), workspace discovery (`discover.ts`),
+// and config layer (`config.ts`) into two oxlint JS plugin rules (wrapped with
+// `eslintCompatPlugin` so they also work under ESLint v9+):
+//   - boundaries/element-types — enforce the configured allow/disallow matrix
+//     (including type-only carve-outs and the `default` verdict).
+//   - boundaries/no-unknown    — flag a workspace-scoped specifier that resolves
+//     to no workspace package (typo / deleted package).
 //
-// oxlint's plugin layer exposes NO module resolver, so both ends of an import are
-// classified by FILE PATH (see engine.ts / discover.ts). The element table and
-// allow-matrix come entirely from `settings.boundaries` (config.ts), which is
-// what makes this package generic — no repo-specific constants live here.
-//
-// Honored alpha-API gotchas (verified against oxlint / @oxlint/plugins 1.69.0):
-//   G1 — `createOnce` runs ONCE across all files. `context.filename` is read
-//        INSIDE the visitor, never in the `createOnce` body.
-//   G2 — `report()` needs a node carrying `range`; we report on the real
-//        `ImportDeclaration` node.
-//   G5 — plugin name `boundaries`; rule ids `boundaries/element-types`,
-//        `boundaries/no-unknown`.
+// Oxlint's JS plugin layer exposes no built-in module resolver, so both ends of
+// an import/export are classified by FILE PATH. Per-file setup runs once in
+// `before()`, returning `false` to skip AST traversal on ignored, unconfigured,
+// or unclassified files.
 
-import { definePlugin, defineRule } from "@oxlint/plugins";
+import { definePlugin, defineRule, eslintCompatPlugin } from "@oxlint/plugins";
 import type { Context, ESTree } from "@oxlint/plugins";
+import { dirname } from "node:path";
 
-import { classifyPath, classifyTarget, evaluate, toRelative } from "./engine.js";
+import { compileConfig } from "./config.js";
+import type {
+  AliasEntry,
+  BoundariesSettings,
+  BoundaryTable,
+  CompiledBoundaries,
+  Element,
+  ElementConfig,
+  RuleConfig,
+  Verdict,
+} from "./config.js";
 import {
   discoverPackages,
   findWorkspaceRoot,
   getPackageIndex,
   resolveSpecifierDir,
 } from "./discover.js";
-import { dirname } from "node:path";
-import { compileConfig, type CompiledBoundaries } from "./config.js";
+import { classifyPath, classifyTarget, evaluate, toRelative } from "./engine.js";
 
-// oxlint exposes its AST node types under the `ESTree` namespace, not as
-// top-level exports. Alias the one node we visit.
-type ImportDeclaration = ESTree.ImportDeclaration;
+export type {
+  AliasEntry,
+  BoundariesSettings,
+  BoundaryTable,
+  CompiledBoundaries,
+  Element,
+  ElementConfig,
+  RuleConfig,
+  Verdict,
+};
 
-// Resolve the monorepo root for a file, memoized by the file's directory. Keying
-// off the file path (not cwd) keeps classification cwd-independent.
+type ReportableNode =
+  | ESTree.ImportDeclaration
+  | ESTree.ExportNamedDeclaration
+  | ESTree.ExportAllDeclaration
+  | ESTree.ImportExpression
+  | ESTree.CallExpression
+  | ESTree.TSImportEqualsDeclaration
+  | ESTree.TSImportType;
+
+// Resolve the workspace root for a file, memoized by directory. Keying off the
+// file path (not cwd) keeps classification cwd-independent.
 const rootCache = new Map<string, string>();
 function rootFor(filename: string, cwd: string): string {
   const fileDir = dirname(filename);
@@ -49,120 +68,261 @@ function rootFor(filename: string, cwd: string): string {
   return root;
 }
 
-// Compile `settings.boundaries` once per workspace root, memoized. Returns null
-// when no `boundaries` config is present (rule is then a no-op). A present but
-// INVALID config throws BoundariesConfigError (actionable) — not swallowed.
-const compiledCache = new Map<string, CompiledBoundaries | null>();
+// Compile `settings.boundaries` memoized per (settings object reference, root).
+// Keying by settings object supports Oxlint nested configs and `overrides` that
+// supply distinct `settings.boundaries` under the same workspace root, while
+// letting old config objects be garbage-collected in long-lived LSP sessions.
+const compiledCache = new WeakMap<object, Map<string, CompiledBoundaries>>();
+
 function compiledFor(context: Context, root: string): CompiledBoundaries | null {
-  const cached = compiledCache.get(root);
+  const settings = context.settings as { boundaries?: unknown } | undefined;
+  const raw = settings?.boundaries;
+  if (raw === undefined || raw === null) return null;
+
+  if (typeof raw !== "object") {
+    // Let compileConfig throw an actionable BoundariesConfigError.
+    return compileConfig(raw);
+  }
+
+  let byRoot = compiledCache.get(raw);
+  const cached = byRoot?.get(root);
   if (cached !== undefined) return cached;
 
-  const settings = context.settings as { boundaries?: unknown };
-  if (settings.boundaries === undefined || settings.boundaries === null) {
-    compiledCache.set(root, null);
-    return null;
-  }
   const packageNames = discoverPackages(root).map((p) => p.name);
-  const compiled = compileConfig(settings.boundaries, { packageNames });
-  compiledCache.set(root, compiled);
+  const compiled = compileConfig(raw, { packageNames });
+  if (!byRoot) {
+    byRoot = new Map();
+    compiledCache.set(raw, byRoot);
+  }
+  byRoot.set(root, compiled);
   return compiled;
 }
 
-// True when the importing file should be skipped entirely (matches an `ignore`
-// pattern), computed against the file's root-relative path.
 function isIgnored(compiled: CompiledBoundaries, filename: string, root: string): boolean {
   if (compiled.ignore.length === 0) return false;
   const rel = toRelative(filename, root);
   return compiled.ignore.some((matcher) => matcher.test(rel));
 }
 
-const plugin = definePlugin({
-  meta: { name: "boundaries" },
-  rules: {
-    "element-types": defineRule({
-      meta: {
-        type: "problem",
-        docs: {
-          description:
-            "Enforce the configured cross-package dependency matrix (which element types may import which).",
+// Extract a static string value from an expression (string literal or
+// expressionless template literal) for `import(...)` and `require(...)`.
+function extractStaticString(node: ESTree.Expression | ESTree.Argument): string | null {
+  if (node.type === "Literal" && typeof node.value === "string") {
+    return node.value;
+  }
+  if (
+    node.type === "TemplateLiteral" &&
+    node.expressions.length === 0 &&
+    node.quasis.length === 1
+  ) {
+    return node.quasis[0]?.value.cooked ?? null;
+  }
+  return null;
+}
+
+function isTypeOnlyImport(node: ESTree.ImportDeclaration): boolean {
+  if (node.importKind === "type") return true;
+  // `import { type Foo, type Bar } from "..."` has `node.importKind === "value"`,
+  // yet every specifier is type-only. Side-effect imports (`specifiers.length === 0`)
+  // are runtime value imports.
+  if (Array.isArray(node.specifiers) && node.specifiers.length > 0) {
+    return node.specifiers.every(
+      (spec) => spec.type === "ImportSpecifier" && spec.importKind === "type",
+    );
+  }
+  return false;
+}
+
+function isTypeOnlyExportNamed(node: ESTree.ExportNamedDeclaration): boolean {
+  if (node.exportKind === "type") return true;
+  if (Array.isArray(node.specifiers) && node.specifiers.length > 0) {
+    return node.specifiers.every((spec) => spec.exportKind === "type");
+  }
+  return false;
+}
+
+type CheckEdge = (specifier: string, typeOnly: boolean, node: ReportableNode) => void;
+
+function buildModuleVisitors(check: CheckEdge) {
+  return {
+    ImportDeclaration(node: ESTree.ImportDeclaration) {
+      check(node.source.value, isTypeOnlyImport(node), node);
+    },
+    ExportNamedDeclaration(node: ESTree.ExportNamedDeclaration) {
+      if (!node.source) return;
+      check(node.source.value, isTypeOnlyExportNamed(node), node);
+    },
+    ExportAllDeclaration(node: ESTree.ExportAllDeclaration) {
+      check(node.source.value, node.exportKind === "type", node);
+    },
+    ImportExpression(node: ESTree.ImportExpression) {
+      const specifier = extractStaticString(node.source);
+      if (specifier !== null) check(specifier, false, node);
+    },
+    CallExpression(node: ESTree.CallExpression) {
+      if (
+        node.callee.type !== "Identifier" ||
+        node.callee.name !== "require" ||
+        node.arguments.length === 0
+      ) {
+        return;
+      }
+      const firstArg = node.arguments[0];
+      if (!firstArg) return;
+      const specifier = extractStaticString(firstArg);
+      if (specifier !== null) check(specifier, false, node);
+    },
+    TSImportEqualsDeclaration(node: ESTree.TSImportEqualsDeclaration) {
+      if (node.moduleReference.type !== "TSExternalModuleReference") return;
+      check(node.moduleReference.expression.value, node.importKind === "type", node);
+    },
+    TSImportType(node: ESTree.TSImportType) {
+      if (node.source && typeof node.source.value === "string") {
+        check(node.source.value, true, node);
+      }
+    },
+  };
+}
+
+const plugin = eslintCompatPlugin(
+  definePlugin({
+    meta: { name: "boundaries" },
+    rules: {
+      "element-types": defineRule({
+        meta: {
+          type: "problem",
+          docs: {
+            description: "Enforce the configured cross-package / element-type dependency matrix.",
+          },
+          messages: {
+            custom: "{{message}}",
+            disallowed: "'{{from}}' is not allowed to import '{{to}}'.",
+            disallowedValue:
+              "'{{from}}' is not allowed to import '{{to}}' as a value. Use `import type` instead.",
+          },
         },
-      },
-      createOnce(context: Context) {
-        // G1: nothing that reads context.filename here — only inside the visitor.
-        return {
-          ImportDeclaration(node: ImportDeclaration) {
-            const filename = context.filename;
-            const root = rootFor(filename, context.cwd);
-            const compiled = compiledFor(context, root);
-            if (!compiled) return; // rule enabled but not configured -> no-op
-            if (isIgnored(compiled, filename, root)) return;
+        createOnce(context: Context) {
+          let filename = "";
+          let root = "";
+          let compiled: CompiledBoundaries | null = null;
+          let fromType: string | null = null;
 
-            const fromType = classifyPath(filename, root, compiled.elements);
-            if (fromType === null) return; // importing file is not a known element
+          const checkEdge: CheckEdge = (specifier, typeOnly, node) => {
+            if (!compiled || fromType === null) return;
 
-            const specifier = node.source.value;
             const toType = classifyTarget(specifier, filename, root, {
               elements: compiled.elements,
               workspaceScope: compiled.workspaceScope,
+              workspaceScopes: compiled.workspaceScopes,
+              aliases: compiled.aliases,
             });
-            if (toType === null) return; // external dep / unclassifiable — not an edge
+            if (toType === null) return; // external dep / unclassifiable
 
-            const typeOnly = node.importKind === "type";
-            const verdict = evaluate(fromType, toType, typeOnly, compiled.table);
-            // The engine never applies `default`; do it here. An uncovered edge
-            // (verdict.allowed === false with reason "disallow") is permitted
-            // when default is "allow".
+            const verdict = evaluate(fromType, toType, typeOnly, compiled.table, compiled.default);
             if (verdict.allowed) return;
-            if (compiled.default === "allow") return;
 
-            // G2: report on the real ImportDeclaration node (carries range).
             const custom = compiled.messageFor(fromType, toType);
-            const message =
-              custom ??
-              `'${fromType}' is not allowed to import '${toType}'.` +
-                (typeOnly ? "" : ` (If this should be type-only, use \`import type\`.)`);
-            context.report({ message, node });
-          },
-        };
-      },
-    }),
+            if (custom !== undefined) {
+              context.report({ messageId: "custom", data: { message: custom }, node });
+              return;
+            }
 
-    "no-unknown": defineRule({
-      meta: {
-        type: "problem",
-        docs: {
-          description:
-            "Disallow importing a workspace-scope specifier that resolves to no package (typo / nonexistent).",
-        },
-      },
-      createOnce(context: Context) {
-        return {
-          ImportDeclaration(node: ImportDeclaration) {
-            const filename = context.filename;
-            const root = rootFor(filename, context.cwd);
-            const compiled = compiledFor(context, root);
-            if (!compiled) return;
-            if (isIgnored(compiled, filename, root)) return;
+            if (
+              !typeOnly &&
+              evaluate(fromType, toType, true, compiled.table, compiled.default).allowed
+            ) {
+              context.report({
+                messageId: "disallowedValue",
+                data: { from: fromType, to: toType },
+                node,
+              });
+              return;
+            }
 
-            // Only meaningful from a recognized element.
-            if (classifyPath(filename, root, compiled.elements) === null) return;
-
-            const specifier = node.source.value;
-            if (!specifier.startsWith(compiled.workspaceScope)) return; // external/relative
-
-            const dir = resolveSpecifierDir(specifier, getPackageIndex(root));
-            if (dir !== null) return; // resolves to a real workspace package
-
-            // G2: report on the real node.
             context.report({
-              message: `Unknown workspace import: '${specifier}' resolves to no ${compiled.workspaceScope}* package (typo?).`,
+              messageId: "disallowed",
+              data: { from: fromType, to: toType },
               node,
             });
+          };
+
+          return {
+            before() {
+              filename = context.filename;
+              root = rootFor(filename, context.cwd);
+              compiled = compiledFor(context, root);
+              if (!compiled || isIgnored(compiled, filename, root)) {
+                compiled = null;
+                fromType = null;
+                return false;
+              }
+              fromType = classifyPath(filename, root, compiled.elements);
+              if (fromType === null) return false;
+              return undefined;
+            },
+            ...buildModuleVisitors(checkEdge),
+          };
+        },
+      }),
+
+      "no-unknown": defineRule({
+        meta: {
+          type: "problem",
+          docs: {
+            description:
+              "Disallow importing a workspace-scoped specifier that resolves to no package (typo / nonexistent).",
           },
-        };
-      },
-    }),
-  },
-});
+          messages: {
+            unknownWorkspaceImport:
+              "Unknown workspace import: '{{specifier}}' resolves to no {{scope}}* package (typo?).",
+          },
+        },
+        createOnce(context: Context) {
+          let root = "";
+          let compiled: CompiledBoundaries | null = null;
+
+          const checkUnknown: CheckEdge = (specifier, _typeOnly, node) => {
+            if (!compiled || compiled.workspaceScopes.length === 0) return;
+            const matchedScope = compiled.workspaceScopes.find((scope) =>
+              specifier.startsWith(scope),
+            );
+            if (!matchedScope) return;
+
+            const dir = resolveSpecifierDir(specifier, getPackageIndex(root));
+            if (dir !== null) return;
+
+            context.report({
+              messageId: "unknownWorkspaceImport",
+              data: { specifier, scope: matchedScope },
+              node,
+            });
+          };
+
+          return {
+            before() {
+              const filename = context.filename;
+              root = rootFor(filename, context.cwd);
+              compiled = compiledFor(context, root);
+              if (
+                !compiled ||
+                compiled.workspaceScopes.length === 0 ||
+                isIgnored(compiled, filename, root)
+              ) {
+                compiled = null;
+                return false;
+              }
+              if (classifyPath(filename, root, compiled.elements) === null) {
+                compiled = null;
+                return false;
+              }
+              return undefined;
+            },
+            ...buildModuleVisitors(checkUnknown),
+          };
+        },
+      }),
+    },
+  }),
+);
 
 export default plugin;
