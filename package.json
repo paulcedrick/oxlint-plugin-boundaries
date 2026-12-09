@@ -1,6 +1,6 @@
 {
   "name": "oxlint-plugin-boundaries",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Config-driven cross-package / element-type boundaries enforcement for oxlint — a zero-resolver JS plugin. Declare your element table and allow/disallow matrix in `oxlint.config.ts` or `.oxlintrc.json`.",
   "keywords": [
     "architecture",
